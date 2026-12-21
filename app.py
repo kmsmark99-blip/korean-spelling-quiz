@@ -200,6 +200,68 @@ def save_quiz_result_to_db(
         conn.close()
 
 
+def render_ranking_table(target_diff):
+    """지정된 난이도(전체는 None)의 순위표와 1위 요약을 렌더링합니다."""
+    rankings = rank_service.get_rankings(difficulty=target_diff, limit=10)
+    label = "전체" if target_diff is None else target_diff
+
+    if rankings:
+        top = rankings[0]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric(f"🥇 {label} 1위", top["username"])
+        c2.metric("최고 점수", f"{top['total_score']}점")
+        c3.metric("정답률", f"{top['accuracy']}%")
+        c4.metric("평균 풀이 시간", f"{top['average_time']}초")
+
+        st.markdown("")
+        rank_df = pd.DataFrame(rankings)
+
+        medal_map = {1: "🥇 1위", 2: "🥈 2위", 3: "🥉 3위"}
+        rank_df["순위"] = rank_df["rank"].apply(lambda r: medal_map.get(r, f"{r}위"))
+
+        display_rank_df = rank_df[
+            [
+                "순위",
+                "username",
+                "difficulty",
+                "total_score",
+                "correct_count",
+                "wrong_count",
+                "accuracy",
+                "average_time",
+                "created_at",
+            ]
+        ].rename(
+            columns={
+                "username": "닉네임",
+                "difficulty": "난이도",
+                "total_score": "최종 점수",
+                "correct_count": "정답",
+                "wrong_count": "오답",
+                "accuracy": "정답률",
+                "average_time": "평균 시간(초)",
+                "created_at": "기록 일시",
+            }
+        )
+
+        st.dataframe(
+            display_rank_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "최종 점수": st.column_config.NumberColumn(format="%d점"),
+                "정답률": st.column_config.ProgressColumn(
+                    min_value=0,
+                    max_value=100,
+                    format="%.1f%%",
+                ),
+                "평균 시간(초)": st.column_config.NumberColumn(format="%.2f초"),
+            },
+        )
+    else:
+        st.info(f"아직 **{label}** 난이도의 순위 기록이 없습니다.")
+
+
 # 세션 상태 초기화
 if "screen" not in st.session_state:
     st.session_state.screen = "start"  # start | quiz | result
@@ -512,75 +574,20 @@ with tab_quiz:
             st.rerun()
 
 # ==================================================
-# TAB 2: 순위표
+# TAB 2: 순위표 (난이도별 탭 분리)
 # ==================================================
 with tab_ranking:
     st.subheader("🏆 사용자 순위표")
-    diff_filter = st.selectbox(
-        "난이도 필터",
-        ["전체"] + list(DIFFICULTY_CONFIG.keys()),
-        key="rank_filter",
-    )
-    target_diff = None if diff_filter == "전체" else diff_filter
-    rankings = rank_service.get_rankings(difficulty=target_diff, limit=10)
+    diff_keys = list(DIFFICULTY_CONFIG.keys())
+    tab_labels = ["전체"] + diff_keys
+    rank_subtabs = st.tabs(tab_labels)
 
-    if rankings:
-        # 1위 기록 상단 강조
-        top = rankings[0]
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("🥇 현재 1위", top["username"])
-        c2.metric("최고 점수", f"{top['total_score']}점")
-        c3.metric("정답률", f"{top['accuracy']}%")
-        c4.metric("평균 풀이 시간", f"{top['average_time']}초")
+    with rank_subtabs[0]:
+        render_ranking_table(None)
 
-        st.markdown("")
-        rank_df = pd.DataFrame(rankings)
-
-        # 순위에 메달 표시
-        medal_map = {1: "🥇 1위", 2: "🥈 2위", 3: "🥉 3위"}
-        rank_df["순위"] = rank_df["rank"].apply(lambda r: medal_map.get(r, f"{r}위"))
-
-        display_rank_df = rank_df[
-            [
-                "순위",
-                "username",
-                "difficulty",
-                "total_score",
-                "correct_count",
-                "wrong_count",
-                "accuracy",
-                "average_time",
-                "created_at",
-            ]
-        ].rename(
-            columns={
-                "username": "닉네임",
-                "difficulty": "난이도",
-                "total_score": "최종 점수",
-                "correct_count": "정답",
-                "wrong_count": "오답",
-                "accuracy": "정답률",
-                "average_time": "평균 시간(초)",
-                "created_at": "기록 일시",
-            }
-        )
-
-        st.dataframe(
-            display_rank_df,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "최종 점수": st.column_config.NumberColumn(format="%d점"),
-                "정답률": st.column_config.ProgressColumn(
-                    min_value=0,
-                    max_value=100,
-                    format="%.1f%%",
-                ),
-                "평균 시간(초)": st.column_config.NumberColumn(format="%.2f초"),
-            },
-        )
-    else:
-        st.info("아직 저장된 순위 기록이 없습니다.")
+    for subtab, diff_name in zip(rank_subtabs[1:], diff_keys):
+        with subtab:
+            render_ranking_table(diff_name)
 
 # ==================================================
 # TAB 3: 오답 통계
