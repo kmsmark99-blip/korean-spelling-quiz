@@ -67,14 +67,19 @@ def save_quiz_result_to_db(
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
         tables = {row[0] for row in cursor.fetchall()}
 
-        # 1) users 테이블 처리 (있을 경우)
+        # 1) users 테이블 처리 (id, user_id 등 실제 기본키 컬럼명 자동 탐색)
         user_id = None
         if "users" in tables:
             cursor.execute("PRAGMA table_info(users);")
-            user_cols = {row[1] for row in cursor.fetchall()}
-            if "username" in user_cols:
+            user_info = cursor.fetchall()
+            user_cols = {row[1] for row in user_info}
+            pk_col = next(
+                (c for c in ("id", "user_id") if c in user_cols),
+                next((row[1] for row in user_info if row[5] == 1), None),
+            )
+            if "username" in user_cols and pk_col:
                 cursor.execute(
-                    "SELECT id FROM users WHERE username = ?", (username,)
+                    f"SELECT {pk_col} FROM users WHERE username = ?", (username,)
                 )
                 row = cursor.fetchone()
                 if row:
@@ -103,7 +108,9 @@ def save_quiz_result_to_db(
                     "average_time": summary.get("average_time", 0.0),
                     "bonus_score": summary.get("bonus_score_sum", 0),
                 }
-                insert_cols = [c for c in data_map if c in cols and data_map[c] is not None]
+                insert_cols = [
+                    c for c in data_map if c in cols and data_map[c] is not None
+                ]
                 if insert_cols:
                     placeholders = ", ".join(["?"] * len(insert_cols))
                     col_names = ", ".join(insert_cols)
@@ -131,7 +138,9 @@ def save_quiz_result_to_db(
                         "is_timeout": int(bool(ans.get("is_timeout", False))),
                         "time_taken": ans.get("time_taken", 0.0),
                     }
-                    insert_cols = [c for c in data_map if c in cols and data_map[c] is not None]
+                    insert_cols = [
+                        c for c in data_map if c in cols and data_map[c] is not None
+                    ]
                     if insert_cols:
                         placeholders = ", ".join(["?"] * len(insert_cols))
                         col_names = ", ".join(insert_cols)
