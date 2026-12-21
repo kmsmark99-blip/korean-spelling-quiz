@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import time
 import streamlit as st
@@ -58,16 +59,15 @@ def save_quiz_result_to_db(
     questions: list,
     answers: list,
 ):
-    """퀴즈 완료 결과를 SQLite DB에 직접 저장합니다."""
+    """퀴즈 완료 결과를 records, questions, answer_logs 테이블에 정확히 저장합니다."""
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
 
     try:
-        # 현재 DB에 존재하는 테이블 목록 확인
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
         tables = {row[0] for row in cursor.fetchall()}
 
-        # 1) users 테이블 처리 (id, user_id 등 실제 기본키 컬럼명 자동 탐색)
+        # 1) users 테이블 처리 (있을 경우)
         user_id = None
         if "users" in tables:
             cursor.execute("PRAGMA table_info(users);")
@@ -90,65 +90,109 @@ def save_quiz_result_to_db(
                     )
                     user_id = cursor.lastrowid
 
-        # 2) quiz_results 또는 rankings 테이블 저장
-        for tbl in ("quiz_results", "rankings", "scores"):
-            if tbl in tables:
-                cursor.execute(f"PRAGMA table_info({tbl});")
-                cols = {row[1] for row in cursor.fetchall()}
-                data_map = {
-                    "user_id": user_id,
-                    "username": username,
-                    "difficulty": difficulty,
-                    "total_score": summary.get("total_score", 0),
-                    "score": summary.get("total_score", 0),
-                    "correct_count": summary.get("correct_count", 0),
-                    "wrong_count": summary.get("wrong_count", 0),
-                    "total_questions": len(questions),
-                    "accuracy": summary.get("accuracy", 0.0),
-                    "average_time": summary.get("average_time", 0.0),
-                    "bonus_score": summary.get("bonus_score_sum", 0),
-                }
-                insert_cols = [
-                    c for c in data_map if c in cols and data_map[c] is not None
-                ]
-                if insert_cols:
-                    placeholders = ", ".join(["?"] * len(insert_cols))
-                    col_names = ", ".join(insert_cols)
-                    values = [data_map[c] for c in insert_cols]
+        # 2) records 테이블 저장 (RankingService & 난이도 통계용)
+        record_id = None
+        if "records" in tables:
+            cursor.execute("PRAGMA table_info(records);")
+            r_cols = {row[1] for row in cursor.fetchall()}
+            r_map = {
+                "user_id": user_id,
+                "username": username,
+                "difficulty": difficulty,
+                "total_score": summary.get("total_score", 0),
+                "correct_count": summary.get("correct_count", 0),
+                "wrong_count": summary.get("wrong_count", 0),
+                "average_time": summary.get("average_time", 0.0),
+                "accuracy": summary.get("accuracy", 0.0),
+                "bonus_score": summary.get("bonus_score_sum", 0),
+                "total_questions": len(questions),
+            }
+            insert_cols = [c for c in r_map if c in r_cols and r_map[c] is not None]
+            if insert_cols:
+                placeholders = ", ".join(["?"] * len(insert_cols))
+                col_names = ", ".join(insert_cols)
+                values = [r_map[c] for c in insert_cols]
+                cursor.execute(
+                    f"INSERT INTO records ({col_names}) VALUES ({placeholders})",
+                    values,
+                )
+                record_id = cursor.lastrowid
+
+        # 3) questions 및 answer_logs 테이블 저장 (오답 Top 5 & 유형별 정답률용)
+        if "answer_logs" in tables:
+            cursor.execute("PRAGMA table_info(answer_logs);")
+            al_cols = {row[1] for row in cursor.fetchall()}
+
+            q_cols = set()
+            if "questions" in tables:
+                cursor.execute("PRAGMA table_info(questions);")
+                q_cols = {row[1] for row in cursor.fetchall()}
+
+            for q, ans in zip(questions, answers):
+                q_text = getattr(q, "question_text", "")
+                q_cat = getattr(q, "category", ans.get("category", "맞춤법"))
+                q_diff = getattr(q, "difficulty", difficulty)
+                q_ans = getattr(q, "answer", "")
+                q_exp = getattr(q, "explanation", "")
+                q_opts = getattr(q, "options", [])
+
+                # questions 테이블에서 question_id 찾거나 새로 삽입
+                question_id = None
+                if "questions" in tables and "question_text" in q_cols:
                     cursor.execute(
-                        f"INSERT INTO {tbl} ({col_names}) VALUES ({placeholders})",
+                        "SELECT question_id FROM questions WHERE question_text = ?",
+                        (q_text,),
+                    )
+                    q_row = cursor.fetchone()
+                    if q_row:
+                        question_id = q_row[0]
+                    else:
+                        q_map = {
+                            "question_text": q_text,
+                            "options": json.dumps(q_opts, ensure_ascii=False),
+                            "answer": q_ans,
+                            "explanation": q_exp,
+                            "category": q_cat,
+                            "difficulty": q_diff,
+                            "example_sentence": getattr(q, "example_sentence", ""),
+                            "rule_summary": getattr(q, "rule_summary", ""),
+                            "generation_type": getattr(q, "generation_type", "신규"),
+                        }
+                        q_insert_cols = [
+                            c for c in q_map if c in q_cols and q_map[c] is not None
+                        ]
+                        if q_insert_cols:
+                            placeholders = ", ".join(["?"] * len(q_insert_cols))
+                            col_names = ", ".join(q_insert_cols)
+                            values = [q_map[c] for c in q_insert_cols]
+                            cursor.execute(
+                                f"INSERT INTO questions ({col_names}) VALUES ({placeholders})",
+                                values,
+                            )
+                            question_id = cursor.lastrowid
+
+                # answer_logs 테이블에 응답 기록 저장
+                al_map = {
+                    "record_id": record_id,
+                    "question_id": question_id,
+                    "category": q_cat,
+                    "difficulty": q_diff,
+                    "selected_answer": ans.get("selected_answer", ""),
+                    "is_correct": int(bool(ans.get("is_correct", False))),
+                    "is_timeout": int(bool(ans.get("is_timeout", False))),
+                    "time_taken": ans.get("time_taken", 0.0),
+                }
+                al_insert_cols = [
+                    c for c in al_map if c in al_cols and al_map[c] is not None
+                ]
+                if al_insert_cols:
+                    placeholders = ", ".join(["?"] * len(al_insert_cols))
+                    col_names = ", ".join(al_insert_cols)
+                    values = [al_map[c] for c in al_insert_cols]
+                    cursor.execute(
+                        f"INSERT INTO answer_logs ({col_names}) VALUES ({placeholders})",
                         values,
                     )
-
-        # 3) 문제별 오답/정답 기록 테이블 저장 (question_attempts / answers 등)
-        for tbl in ("question_attempts", "quiz_answers", "user_answers", "answers"):
-            if tbl in tables:
-                cursor.execute(f"PRAGMA table_info({tbl});")
-                cols = {row[1] for row in cursor.fetchall()}
-                for q, ans in zip(questions, answers):
-                    data_map = {
-                        "user_id": user_id,
-                        "username": username,
-                        "question_text": getattr(q, "question_text", ""),
-                        "category": getattr(q, "category", ans.get("category", "")),
-                        "difficulty": getattr(q, "difficulty", difficulty),
-                        "selected_answer": ans.get("selected_answer", ""),
-                        "correct_answer": getattr(q, "answer", ""),
-                        "is_correct": int(bool(ans.get("is_correct", False))),
-                        "is_timeout": int(bool(ans.get("is_timeout", False))),
-                        "time_taken": ans.get("time_taken", 0.0),
-                    }
-                    insert_cols = [
-                        c for c in data_map if c in cols and data_map[c] is not None
-                    ]
-                    if insert_cols:
-                        placeholders = ", ".join(["?"] * len(insert_cols))
-                        col_names = ", ".join(insert_cols)
-                        values = [data_map[c] for c in insert_cols]
-                        cursor.execute(
-                            f"INSERT INTO {tbl} ({col_names}) VALUES ({placeholders})",
-                            values,
-                        )
 
         conn.commit()
     finally:
