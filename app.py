@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import time
+import pandas as pd
 import streamlit as st
 
 from config import DIFFICULTY_CONFIG
@@ -522,8 +523,62 @@ with tab_ranking:
     )
     target_diff = None if diff_filter == "전체" else diff_filter
     rankings = rank_service.get_rankings(difficulty=target_diff, limit=10)
+
     if rankings:
-        st.dataframe(rankings, use_container_width=True)
+        # 1위 기록 상단 강조
+        top = rankings[0]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("🥇 현재 1위", top["username"])
+        c2.metric("최고 점수", f"{top['total_score']}점")
+        c3.metric("정답률", f"{top['accuracy']}%")
+        c4.metric("평균 풀이 시간", f"{top['average_time']}초")
+
+        st.markdown("")
+        rank_df = pd.DataFrame(rankings)
+
+        # 순위에 메달 표시
+        medal_map = {1: "🥇 1위", 2: "🥈 2위", 3: "🥉 3위"}
+        rank_df["순위"] = rank_df["rank"].apply(lambda r: medal_map.get(r, f"{r}위"))
+
+        display_rank_df = rank_df[
+            [
+                "순위",
+                "username",
+                "difficulty",
+                "total_score",
+                "correct_count",
+                "wrong_count",
+                "accuracy",
+                "average_time",
+                "created_at",
+            ]
+        ].rename(
+            columns={
+                "username": "닉네임",
+                "difficulty": "난이도",
+                "total_score": "최종 점수",
+                "correct_count": "정답",
+                "wrong_count": "오답",
+                "accuracy": "정답률",
+                "average_time": "평균 시간(초)",
+                "created_at": "기록 일시",
+            }
+        )
+
+        st.dataframe(
+            display_rank_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "최종 점수": st.column_config.NumberColumn(format="%d점"),
+                "정답률": st.column_config.ProgressColumn(
+                    min_value=0,
+                    max_value=100,
+                    format="%.1f%%",
+                ),
+                "평균 시간(초)": st.column_config.NumberColumn(format="%.2f초"),
+            },
+        )
     else:
         st.info("아직 저장된 순위 기록이 없습니다.")
 
@@ -532,16 +587,95 @@ with tab_ranking:
 # ==================================================
 with tab_stats:
     st.subheader("📊 오답 통계 및 유형별 정답률")
+
+    # 1) 오답률이 높은 문제 Top 5
+    st.markdown("#### 🚨 오답률이 높은 문제 Top 5")
     top_wrong = stats_service.get_top_wrong_questions(limit=5)
-    st.markdown("**오답률이 높은 문제 Top 5**")
     if top_wrong:
-        st.dataframe(top_wrong, use_container_width=True)
+        wrong_df = pd.DataFrame(top_wrong)[
+            [
+                "question_text",
+                "category",
+                "difficulty",
+                "total_attempts",
+                "correct_count",
+                "wrong_count",
+                "wrong_rate",
+            ]
+        ].rename(
+            columns={
+                "question_text": "문제 내용",
+                "category": "유형",
+                "difficulty": "난이도",
+                "total_attempts": "풀이 수",
+                "correct_count": "정답",
+                "wrong_count": "오답",
+                "wrong_rate": "오답률",
+            }
+        )
+
+        st.dataframe(
+            wrong_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "문제 내용": st.column_config.TextColumn(width="large"),
+                "오답률": st.column_config.ProgressColumn(
+                    min_value=0,
+                    max_value=100,
+                    format="%.1f%%",
+                ),
+            },
+        )
     else:
         st.info("아직 통계 데이터가 충분하지 않습니다.")
 
-    st.markdown("**유형별 정답률**")
+    st.divider()
+
+    # 2) 유형별 정답률
+    st.markdown("#### 🎯 유형별 정답률")
     cat_acc = stats_service.get_category_accuracy()
     if cat_acc:
-        st.json(cat_acc)
+        # 상단 유형별 요약 카드
+        cat_cols = st.columns(len(cat_acc))
+        for col, (cat_name, stats) in zip(cat_cols, cat_acc.items()):
+            col.metric(
+                label=f"{cat_name} 정답률",
+                value=f"{stats['accuracy']}%",
+                delta=f"{stats['correct_count']} / {stats['total_attempts']} 문항 정답",
+                delta_color="off",
+            )
+
+        st.markdown("")
+        cat_rows = [
+            {
+                "유형": cat_name,
+                "풀이 수": stats["total_attempts"],
+                "정답 수": stats["correct_count"],
+                "정답률": stats["accuracy"],
+            }
+            for cat_name, stats in cat_acc.items()
+        ]
+        cat_df = pd.DataFrame(cat_rows)
+
+        col_table, col_chart = st.columns([1.2, 1])
+        with col_table:
+            st.dataframe(
+                cat_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "정답률": st.column_config.ProgressColumn(
+                        min_value=0,
+                        max_value=100,
+                        format="%.1f%%",
+                    ),
+                },
+            )
+        with col_chart:
+            st.bar_chart(
+                cat_df.set_index("유형")["정답률"],
+                use_container_width=True,
+            )
     else:
         st.info("유형별 기록이 아직 없습니다.")
