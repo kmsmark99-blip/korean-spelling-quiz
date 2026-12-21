@@ -1,3 +1,4 @@
+import sqlite3
 import time
 import streamlit as st
 
@@ -48,6 +49,103 @@ def init_services(api_key: str):
 
 quiz_gen, fb_gen, rec_service, stats_service, rank_service = init_services(API_KEY)
 
+
+def save_quiz_result_to_db(
+    db_path: str,
+    username: str,
+    difficulty: str,
+    summary: dict,
+    questions: list,
+    answers: list,
+):
+    """퀴즈 완료 결과를 SQLite DB에 직접 저장합니다."""
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+
+    try:
+        # 현재 DB에 존재하는 테이블 목록 확인
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+        tables = {row[0] for row in cursor.fetchall()}
+
+        # 1) users 테이블 처리 (있을 경우)
+        user_id = None
+        if "users" in tables:
+            cursor.execute("PRAGMA table_info(users);")
+            user_cols = {row[1] for row in cursor.fetchall()}
+            if "username" in user_cols:
+                cursor.execute(
+                    "SELECT id FROM users WHERE username = ?", (username,)
+                )
+                row = cursor.fetchone()
+                if row:
+                    user_id = row[0]
+                else:
+                    cursor.execute(
+                        "INSERT INTO users (username) VALUES (?)", (username,)
+                    )
+                    user_id = cursor.lastrowid
+
+        # 2) quiz_results 또는 rankings 테이블 저장
+        for tbl in ("quiz_results", "rankings", "scores"):
+            if tbl in tables:
+                cursor.execute(f"PRAGMA table_info({tbl});")
+                cols = {row[1] for row in cursor.fetchall()}
+                data_map = {
+                    "user_id": user_id,
+                    "username": username,
+                    "difficulty": difficulty,
+                    "total_score": summary.get("total_score", 0),
+                    "score": summary.get("total_score", 0),
+                    "correct_count": summary.get("correct_count", 0),
+                    "wrong_count": summary.get("wrong_count", 0),
+                    "total_questions": len(questions),
+                    "accuracy": summary.get("accuracy", 0.0),
+                    "average_time": summary.get("average_time", 0.0),
+                    "bonus_score": summary.get("bonus_score_sum", 0),
+                }
+                insert_cols = [c for c in data_map if c in cols and data_map[c] is not None]
+                if insert_cols:
+                    placeholders = ", ".join(["?"] * len(insert_cols))
+                    col_names = ", ".join(insert_cols)
+                    values = [data_map[c] for c in insert_cols]
+                    cursor.execute(
+                        f"INSERT INTO {tbl} ({col_names}) VALUES ({placeholders})",
+                        values,
+                    )
+
+        # 3) 문제별 오답/정답 기록 테이블 저장 (question_attempts / answers 등)
+        for tbl in ("question_attempts", "quiz_answers", "user_answers", "answers"):
+            if tbl in tables:
+                cursor.execute(f"PRAGMA table_info({tbl});")
+                cols = {row[1] for row in cursor.fetchall()}
+                for q, ans in zip(questions, answers):
+                    data_map = {
+                        "user_id": user_id,
+                        "username": username,
+                        "question_text": getattr(q, "question_text", ""),
+                        "category": getattr(q, "category", ans.get("category", "")),
+                        "difficulty": getattr(q, "difficulty", difficulty),
+                        "selected_answer": ans.get("selected_answer", ""),
+                        "correct_answer": getattr(q, "answer", ""),
+                        "is_correct": int(bool(ans.get("is_correct", False))),
+                        "is_timeout": int(bool(ans.get("is_timeout", False))),
+                        "time_taken": ans.get("time_taken", 0.0),
+                    }
+                    insert_cols = [c for c in data_map if c in cols and data_map[c] is not None]
+                    if insert_cols:
+                        placeholders = ", ".join(["?"] * len(insert_cols))
+                        col_names = ", ".join(insert_cols)
+                        values = [data_map[c] for c in insert_cols]
+                        cursor.execute(
+                            f"INSERT INTO {tbl} ({col_names}) VALUES ({placeholders})",
+                            values,
+                        )
+
+        conn.commit()
+    finally:
+        conn.close()
+
+
 # 세션 상태 초기화
 if "screen" not in st.session_state:
     st.session_state.screen = "start"  # start | quiz | result
@@ -63,6 +161,8 @@ if "username" not in st.session_state:
     st.session_state.username = ""
 if "difficulty" not in st.session_state:
     st.session_state.difficulty = "중급"
+if "result_saved" not in st.session_state:
+    st.session_state.result_saved = False
 
 
 def reset_quiz():
@@ -71,6 +171,7 @@ def reset_quiz():
     st.session_state.current_idx = 0
     st.session_state.answers = []
     st.session_state.q_start_time = time.time()
+    st.session_state.result_saved = False
 
 
 def move_to_next_or_result(result_item: dict):
@@ -215,6 +316,7 @@ with tab_quiz:
                     st.session_state.current_idx = 0
                     st.session_state.answers = []
                     st.session_state.q_start_time = time.time()
+                    st.session_state.result_saved = False
                     st.session_state.screen = "quiz"
                     st.rerun()
                 else:
@@ -262,6 +364,23 @@ with tab_quiz:
     # 5-3 & 5-4. 퀴즈 결과 분석 및 상세 오답 복습 화면
     elif st.session_state.screen == "result":
         summary = summarize_quiz_results(st.session_state.answers)
+
+        # 결과 화면 최초 진입 시 1회만 DB에 저장
+        if not st.session_state.result_saved:
+            try:
+                save_quiz_result_to_db(
+                    db_path=DB_PATH,
+                    username=st.session_state.username,
+                    difficulty=st.session_state.difficulty,
+                    summary=summary,
+                    questions=st.session_state.questions,
+                    answers=st.session_state.answers,
+                )
+                st.session_state.result_saved = True
+                st.toast("✅ 퀴즈 결과가 순위표 및 오답 통계에 저장되었습니다.")
+            except Exception as e:
+                st.error(f"결과 DB 저장 중 오류 발생: {e}")
+
         st.subheader(f"🎉 {st.session_state.username}님의 퀴즈 결과")
 
         m1, m2, m3, m4 = st.columns(4)
