@@ -1,0 +1,375 @@
+import time
+import streamlit as st
+
+from config import DIFFICULTY_CONFIG
+from database.db_manager import migrate_database
+from models.question import Question
+from services.feedback_generator import FeedbackGenerator
+from services.quiz_generator import QuizGenerator
+from services.ranking_service import RankingService
+from services.recommendation_service import RecommendationService
+from services.statistics_service import StatisticsService
+from utils.quiz_logic import (
+    get_difficulty_setting,
+    get_remaining_time,
+    grade_answer,
+    summarize_quiz_results,
+)
+
+# --------------------------------------------------
+# 1. 기본 설정 및 서비스 초기화
+# --------------------------------------------------
+DB_PATH = "slangquiz.db"
+API_KEY = st.secrets.get("GEMINI_API_KEY", "")
+
+st.set_page_config(
+    page_title="AI 우리말 맞춤법 퀴즈",
+    page_icon="📝",
+    layout="wide",
+)
+
+# 기존 DB 데이터 보존 및 신규 컬럼 마이그레이션
+migrate_database(DB_PATH)
+
+
+@st.cache_resource
+def init_services(api_key: str):
+    quiz_gen = QuizGenerator(api_key=api_key) if api_key else None
+    fb_gen = FeedbackGenerator(api_key=api_key) if api_key else None
+    rec_service = (
+        RecommendationService(db_path=DB_PATH, quiz_generator=quiz_gen)
+        if quiz_gen
+        else None
+    )
+    stats_service = StatisticsService(db_path=DB_PATH)
+    rank_service = RankingService(db_path=DB_PATH)
+    return quiz_gen, fb_gen, rec_service, stats_service, rank_service
+
+
+quiz_gen, fb_gen, rec_service, stats_service, rank_service = init_services(API_KEY)
+
+# 세션 상태 초기화
+if "screen" not in st.session_state:
+    st.session_state.screen = "start"  # start | quiz | result
+if "questions" not in st.session_state:
+    st.session_state.questions = []
+if "current_idx" not in st.session_state:
+    st.session_state.current_idx = 0
+if "answers" not in st.session_state:
+    st.session_state.answers = []
+if "q_start_time" not in st.session_state:
+    st.session_state.q_start_time = time.time()
+if "username" not in st.session_state:
+    st.session_state.username = ""
+if "difficulty" not in st.session_state:
+    st.session_state.difficulty = "중급"
+
+
+def reset_quiz():
+    st.session_state.screen = "start"
+    st.session_state.questions = []
+    st.session_state.current_idx = 0
+    st.session_state.answers = []
+    st.session_state.q_start_time = time.time()
+
+
+def move_to_next_or_result(result_item: dict):
+    st.session_state.answers.append(result_item)
+    if st.session_state.current_idx + 1 < len(st.session_state.questions):
+        st.session_state.current_idx += 1
+        st.session_state.q_start_time = time.time()
+    else:
+        st.session_state.screen = "result"
+    st.rerun()
+
+
+# --------------------------------------------------
+# 2. 실시간 타이머 컴포넌트 (@st.fragment)
+# --------------------------------------------------
+@st.fragment(run_every=1)
+def render_timer(current_q: Question):
+    setting = get_difficulty_setting(current_q.difficulty)
+    time_limit = setting["time_limit"]
+    remaining = get_remaining_time(st.session_state.q_start_time, time_limit)
+    progress = max(0.0, min(1.0, remaining / time_limit))
+
+    st.progress(progress)
+    if remaining <= 3:
+        st.error(f"⏰ 남은 시간: {int(remaining)}초")
+    else:
+        st.info(f"⏱️ 남은 시간: {int(remaining)}초")
+
+    if remaining <= 0:
+        timeout_res = grade_answer(
+            question=current_q,
+            selected_answer="",
+            time_taken=float(time_limit),
+            is_timeout=True,
+        )
+        move_to_next_or_result(timeout_res)
+
+
+# --------------------------------------------------
+# 3. 헤더 및 메인 탭 구성
+# --------------------------------------------------
+st.title("📝 AI 기반 우리말 맞춤법 퀴즈")
+st.caption("맞춤법 · 띄어쓰기 · 표준어 · 외래어 | Gemini AI 맞춤형 학습 & 분석")
+
+if not API_KEY:
+    st.warning(
+        "⚠️ `st.secrets['GEMINI_API_KEY']`가 설정되지 않았습니다. Streamlit Secrets 설정을 확인해 주세요."
+    )
+
+tab_quiz, tab_ranking, tab_stats = st.tabs(
+    ["🎮 퀴즈 학습", "🏆 순위표", "📊 오답 통계"]
+)
+
+# ==================================================
+# TAB 1: 퀴즈 학습 (시작 / 진행 / 결과 및 오답 복습)
+# ==================================================
+with tab_quiz:
+    # 5-1. 퀴즈 시작 화면
+    if st.session_state.screen == "start":
+        st.subheader("퀴즈 설정")
+        col1, col2 = st.columns(2)
+        with col1:
+            username = st.text_input(
+                "닉네임",
+                value=st.session_state.username,
+                placeholder="2자 이상 입력",
+            )
+            difficulty = st.selectbox(
+                "난이도 선택",
+                list(DIFFICULTY_CONFIG.keys()),
+                index=1,
+            )
+            category_choice = st.selectbox(
+                "문제 유형",
+                ["전체 혼합", "맞춤법", "띄어쓰기", "표준어", "외래어"],
+            )
+        with col2:
+            count = st.radio("문항 수", [5, 10], horizontal=True)
+            learning_mode = st.selectbox(
+                "학습 모드",
+                ["일반 모드", "약점 집중 복습 모드", "유사 문제 학습 모드"],
+            )
+            setting = get_difficulty_setting(difficulty)
+            st.info(
+                f"⏱️ 제한 시간: **{setting['time_limit']}초** | "
+                f"기본 배점: **{setting['base_score']}점** | "
+                f"스피드 보너스 최대: **+{setting['max_bonus']}점**"
+            )
+
+        if st.button("🚀 퀴즈 시작하기", use_container_width=True, type="primary"):
+            if len(username.strip()) < 2:
+                st.error("닉네임을 2자 이상 입력해 주세요.")
+            elif not quiz_gen:
+                st.error("Gemini API 키가 설정되어 있어야 문제를 생성할 수 있습니다.")
+            else:
+                st.session_state.username = username.strip()
+                st.session_state.difficulty = difficulty
+                selected_cat = (
+                    None if category_choice == "전체 혼합" else category_choice
+                )
+
+                with st.spinner("Gemini AI가 맞춤법 문제를 생성하고 있습니다..."):
+                    if learning_mode == "약점 집중 복습 모드" and rec_service:
+                        rec_result = rec_service.generate_weakness_quiz(
+                            username=st.session_state.username,
+                            difficulty=difficulty,
+                            count=count,
+                        )
+                        questions = rec_result["questions"]
+                        if rec_result["weak_categories"]:
+                            st.toast(
+                                f"취약 유형 집중 출제: {', '.join(rec_result['weak_categories'])}"
+                            )
+                    elif learning_mode == "유사 문제 학습 모드" and rec_service:
+                        wrong_qs = rec_service.get_recent_wrong_questions(
+                            st.session_state.username, limit=1
+                        )
+                        if wrong_qs:
+                            questions = rec_service.generate_similar_from_wrong(
+                                username=st.session_state.username,
+                                reference_question=wrong_qs[0],
+                                difficulty=difficulty,
+                                count=count,
+                            )
+                        else:
+                            questions = quiz_gen.generate_questions(
+                                difficulty=difficulty,
+                                count=count,
+                                category=selected_cat,
+                                generation_type="신규",
+                            )
+                    else:
+                        questions = quiz_gen.generate_questions(
+                            difficulty=difficulty,
+                            count=count,
+                            category=selected_cat,
+                            generation_type="신규",
+                        )
+
+                if questions:
+                    st.session_state.questions = questions
+                    st.session_state.current_idx = 0
+                    st.session_state.answers = []
+                    st.session_state.q_start_time = time.time()
+                    st.session_state.screen = "quiz"
+                    st.rerun()
+                else:
+                    st.error("문제 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.")
+
+    # 5-2. 퀴즈 진행 화면
+    elif st.session_state.screen == "quiz":
+        idx = st.session_state.current_idx
+        total = len(st.session_state.questions)
+        q: Question = st.session_state.questions[idx]
+
+        st.progress((idx + 1) / total, text=f"진행률: {idx + 1} / {total} 문항")
+        st.markdown(f"**[{q.difficulty} · {q.category}]** ({q.generation_type} 문제)")
+
+        # 실시간 타이머
+        render_timer(q)
+
+        st.subheader(f"Q{idx + 1}. {q.question_text}")
+        selected = st.radio(
+            "정답을 선택하세요:",
+            q.options,
+            index=None,
+            key=f"q_radio_{idx}",
+        )
+
+        col_sub, col_quit = st.columns([3, 1])
+        with col_sub:
+            if st.button("✅ 답안 제출", use_container_width=True, type="primary"):
+                if selected is None:
+                    st.warning("선택지를 먼저 골라주세요.")
+                else:
+                    elapsed = time.time() - st.session_state.q_start_time
+                    res = grade_answer(
+                        question=q,
+                        selected_answer=selected,
+                        time_taken=elapsed,
+                        is_timeout=False,
+                    )
+                    move_to_next_or_result(res)
+        with col_quit:
+            if st.button("중단", use_container_width=True):
+                reset_quiz()
+                st.rerun()
+
+    # 5-3 & 5-4. 퀴즈 결과 분석 및 상세 오답 복습 화면
+    elif st.session_state.screen == "result":
+        summary = summarize_quiz_results(st.session_state.answers)
+        st.subheader(f"🎉 {st.session_state.username}님의 퀴즈 결과")
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(
+            "최종 점수",
+            f"{summary['total_score']}점",
+            f"보너스 +{summary['bonus_score_sum']}점",
+        )
+        m2.metric(
+            "정답 / 오답",
+            f"{summary['correct_count']} / {summary['wrong_count']}",
+        )
+        m3.metric("정답률", f"{summary['accuracy']}%")
+        m4.metric("평균 풀이 시간", f"{summary['average_time']}초")
+
+        # AI 학습 총평
+        if fb_gen:
+            cat_stats = {}
+            for ans in st.session_state.answers:
+                cat = ans["category"]
+                if cat not in cat_stats:
+                    cat_stats[cat] = {"total": 0, "correct": 0}
+                cat_stats[cat]["total"] += 1
+                if ans["is_correct"]:
+                    cat_stats[cat]["correct"] += 1
+
+            weak_cats = [
+                c
+                for c, v in cat_stats.items()
+                if (v["correct"] / v["total"]) < 0.7
+            ]
+            ai_summary = fb_gen.generate_quiz_summary_feedback(
+                username=st.session_state.username,
+                difficulty=st.session_state.difficulty,
+                summary=summary,
+                category_stats=cat_stats,
+                wrong_categories=weak_cats,
+            )
+            st.info(f"🤖 **AI 학습 총평**\n\n{ai_summary}")
+
+        st.divider()
+        st.subheader("📖 상세 오답 복습")
+        only_wrong = st.checkbox("틀린 문제만 모아보기", value=True)
+
+        for i, (q, ans) in enumerate(
+            zip(st.session_state.questions, st.session_state.answers), start=1
+        ):
+            if only_wrong and ans["is_correct"]:
+                continue
+
+            status_badge = (
+                "✅ 정답"
+                if ans["is_correct"]
+                else ("⏰ 시간 초과" if ans["is_timeout"] else "❌ 오답")
+            )
+            with st.expander(f"Q{i}. [{q.category}] {q.question_text} — {status_badge}"):
+                st.write(f"- **내 선택:** {ans['selected_answer'] or '(미선택)'}")
+                st.write(f"- **정답:** `{q.answer}`")
+                if fb_gen:
+                    detail = fb_gen.generate_detailed_explanation(
+                        question=q,
+                        selected_answer=ans["selected_answer"],
+                        is_timeout=ans["is_timeout"],
+                    )
+                    st.write(f"- **정답 이유:** {detail.get('reason', q.explanation)}")
+                    if detail.get("core_rule"):
+                        st.write(f"- **핵심 규칙:** {detail['core_rule']}")
+                    if detail.get("example_sentence"):
+                        st.write(f"- **올바른 예문:** {detail['example_sentence']}")
+                else:
+                    st.write(f"- **해설:** {q.explanation}")
+
+        if st.button("🔄 새 퀴즈 풀기", use_container_width=True, type="primary"):
+            reset_quiz()
+            st.rerun()
+
+# ==================================================
+# TAB 2: 순위표
+# ==================================================
+with tab_ranking:
+    st.subheader("🏆 사용자 순위표")
+    diff_filter = st.selectbox(
+        "난이도 필터",
+        ["전체"] + list(DIFFICULTY_CONFIG.keys()),
+        key="rank_filter",
+    )
+    target_diff = None if diff_filter == "전체" else diff_filter
+    rankings = rank_service.get_rankings(difficulty=target_diff, limit=10)
+    if rankings:
+        st.dataframe(rankings, use_container_width=True)
+    else:
+        st.info("아직 저장된 순위 기록이 없습니다.")
+
+# ==================================================
+# TAB 3: 오답 통계
+# ==================================================
+with tab_stats:
+    st.subheader("📊 오답 통계 및 유형별 정답률")
+    top_wrong = stats_service.get_top_wrong_questions(limit=5)
+    st.markdown("**오답률이 높은 문제 Top 5**")
+    if top_wrong:
+        st.dataframe(top_wrong, use_container_width=True)
+    else:
+        st.info("아직 통계 데이터가 충분하지 않습니다.")
+
+    st.markdown("**유형별 정답률**")
+    cat_acc = stats_service.get_category_accuracy()
+    if cat_acc:
+        st.json(cat_acc)
+    else:
+        st.info("유형별 기록이 아직 없습니다.")
